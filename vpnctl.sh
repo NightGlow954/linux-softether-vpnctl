@@ -1,13 +1,14 @@
 #!/bin/bash
 # SoftEther VPN Client 控制脚本
-# Version 2.1
+# v2.2：修复首次/特殊状态下连接失败（NetworkManager 抢先激活），
+#       并修复 lo 回环网卡未启用导致 vpncmd 连接 localhost 失败的问题。
 # 用法:
-#   ./vpn-ctl.sh                                        # 列出账户
-#   ./vpn-ctl.sh <账户名> connect|c                     # 连接
-#   ./vpn-ctl.sh <账户名> disconnect|d                  # 断开
-#   ./vpn-ctl.sh add <新连接名> <地址:端口> <Hub名>     # 新增连接（用户名/密码交互输入）
-#   ./vpn-ctl.sh import <配置文件路径>                  # 导入连接设置
-#   ./vpn-ctl.sh del <连接名>                           # 删除连接
+#   ./vpnctl.sh                                        # 列出账户
+#   ./vpnctl.sh <账户名> connect|c                     # 连接
+#   ./vpnctl.sh <账户名> disconnect|d                  # 断开
+#   ./vpnctl.sh add <新连接名> <地址:端口> <Hub名>     # 新增连接（用户名/密码交互输入）
+#   ./vpnctl.sh import <配置文件路径>                  # 导入连接设置
+#   ./vpnctl.sh del <连接名>                           # 删除连接
 
 set -e
 
@@ -15,16 +16,83 @@ SCRIPT_NAME="$(basename "$0")"
 
 VPN_DIR="/opt/vpnclient"
 VPN_IF="vpn_1"
-NM_CON_NAME="vpn-dhcp-$VPN_IF"
+NM_CON_NAME="dhcp-$VPN_IF"
 
 TARGET_NET=(
     "10.10.0.0/16"
 )
 
+# ===== 通用等待：轮询命令直到成功，最长 $2 秒 =====
+# 用法: wait_until "<描述>" <超时秒数> <命令...>
+wait_until() {
+    local desc="$1" timeout="$2"
+    shift 2
+    local i=0
+    while [ "$i" -lt "$timeout" ]; do
+        if "$@" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    echo "    [等待超时 ${timeout}s] $desc"
+    return 1
+}
+
+# 虚拟网卡已创建且已被 NetworkManager 识别
+device_ready() {
+    ip link show "$VPN_IF" >/dev/null 2>&1 || return 1
+    nmcli -t -f DEVICE device status 2>/dev/null | cut -d: -f1 | grep -qx "$VPN_IF"
+}
+
+# 虚拟网卡已通过 DHCP 取得 IPv4 地址
+ip_ready() {
+    ip -4 addr show dev "$VPN_IF" 2>/dev/null | grep -q 'inet '
+}
+
+# 回环网卡 lo 已启用且带回环地址（vpncmd 通过 localhost 连接管理服务）
+lo_ready() {
+    ip -4 addr show dev lo 2>/dev/null | grep -q '127\.0\.0\.1/' \
+        && ip link show lo 2>/dev/null | grep -qE '<[^>]*UP'
+}
+
+# 修复 lo：未启用则拉起，缺回环地址则补上（127.0.0.1/8、::1/128）
+ensure_lo() {
+    # lo 已正常时直接返回，不做任何修改
+    if lo_ready; then
+        echo ">>> 回环网卡 lo 已就绪"
+        return 0
+    fi
+
+    ip link set lo up 2>/dev/null || true
+    ip -4 addr show dev lo 2>/dev/null | grep -q '127\.0\.0\.1/' \
+        || ip addr add 127.0.0.1/8 dev lo 2>/dev/null || true
+    ip -6 addr show dev lo 2>/dev/null | grep -q '::1/' \
+        || ip addr add ::1/128 dev lo 2>/dev/null || true
+
+    if lo_ready; then
+        echo ">>> 回环网卡 lo 已就绪"
+        return 0
+    fi
+    echo "错误：回环网卡 lo 不可用，请手动执行："
+    echo "    ip link set lo up && ip addr add 127.0.0.1/8 dev lo"
+    return 1
+}
+
+# VPN Client 管理服务可通过 localhost 访问
+vpncmd_ready() {
+    "$VPN_DIR/vpncmd" localhost /CLIENT /CMD VersionGet >/dev/null 2>&1
+}
+
 # ===== 自动提权 =====
 if [ "$(id -u)" -ne 0 ]; then
     exec sudo "$0" "$@"
 fi
+
+# ===== 确保回环网卡可用 =====
+# vpncmd 通过 localhost（127.0.0.1 / ::1）连接 VPN Client 管理服务，
+# lo 未启用时连接会直接失败，因此必须在启动服务之前修复。
+ensure_lo || exit 1
 
 # ===== 检查 VPN 后台服务 =====
 if pgrep -x "vpnclient" >/dev/null 2>&1; then
@@ -32,7 +100,16 @@ if pgrep -x "vpnclient" >/dev/null 2>&1; then
 else
     echo ">>> VPN Client 服务未运行，正在启动..."
     "$VPN_DIR/vpnclient" start
-    sleep 1
+fi
+
+# 冷启动时管理端口可能尚未就绪，轮询等待而不是固定 sleep
+echo ">>> 等待 VPN Client 管理服务就绪..."
+if ! wait_until "VPN Client 管理服务就绪" 15 vpncmd_ready; then
+    echo "错误：无法通过 localhost 连接 VPN Client 管理服务。诊断信息："
+    ip -br addr show lo || true
+    pgrep -a vpnclient || true
+    echo "    如服务已在运行但仍不可达，可尝试：$VPN_DIR/vpnclient stop && $VPN_DIR/vpnclient start"
+    exit 1
 fi
 
 # ===== 新增连接 =====
@@ -145,11 +222,11 @@ if [ $# -eq 0 ]; then
     "$VPN_DIR/vpncmd" localhost /CLIENT /CMD AccountList
     echo ""
     echo "用法："
-    echo "  $SCRIPT_NAME <账户名> connect|c                    # 连接"
-    echo "  $SCRIPT_NAME <账户名> disconnect|d                 # 断开"
-    echo "  $SCRIPT_NAME add <名> <地址:端口> <Hub>             # 新增（用户名/密码交互输入）"
-    echo "  $SCRIPT_NAME import <配置文件路径>                 # 导入"
-    echo "  $SCRIPT_NAME del <连接名>                          # 删除"
+    echo "  $SCRIPT_NAME <账户名> connect|c                 # 连接"
+    echo "  $SCRIPT_NAME <账户名> disconnect|d              # 断开"
+    echo "  $SCRIPT_NAME add <名> <地址:端口> <Hub>         # 新增（用户名/密码交互输入）"
+    echo "  $SCRIPT_NAME import <配置文件路径>              # 导入"
+    echo "  $SCRIPT_NAME del <连接名>                       # 删除"
     exit 0
 fi
 
@@ -168,11 +245,18 @@ case "$ACTION" in
         echo ">>> 连接账户: $ACCOUNT_NAME"
         "$VPN_DIR/vpncmd" localhost /CLIENT /CMD AccountConnect "$ACCOUNT_NAME"
 
-        echo ">>> 等待隧道建立..."
-        sleep 3
+        # 用轮询替代固定 sleep：冷启动时 vpn_1 网卡可能尚未创建/未被 NM 识别
+        echo ">>> 等待虚拟网卡 $VPN_IF 就绪..."
+        if ! wait_until "虚拟网卡 $VPN_IF 就绪" 30 device_ready; then
+            echo "错误：等待虚拟网卡 $VPN_IF 超时，请检查 VPN 隧道是否已建立。诊断信息："
+            "$VPN_DIR/vpncmd" localhost /CLIENT /CMD AccountList | grep -A4 "$ACCOUNT_NAME" || true
+            ip -br link show || true
+            exit 1
+        fi
 
         echo ">>> 通过 NetworkManager 获取 IP..."
         if nmcli -t -f NAME connection show | grep -qx "$NM_CON_NAME"; then
+            nmcli connection down "$NM_CON_NAME" &>/dev/null || true
             nmcli connection delete "$NM_CON_NAME" &>/dev/null || true
         fi
         while IFS= read -r con; do
@@ -182,30 +266,51 @@ case "$ACTION" in
             echo "    已清理自动生成连接: $con"
         done < <(nmcli -t -f NAME,DEVICE connection show | awk -F: -v d="$VPN_IF" '$2==d {print $1}')
 
-        # 连接可能已存在（上次运行创建过），避免 connection add 因重复而失败退出
-        if ! nmcli connection show "$NM_CON_NAME" >/dev/null 2>&1; then
-            nmcli connection add type tun con-name "$NM_CON_NAME" ifname "$VPN_IF"
-        fi
-        nmcli connection modify "$NM_CON_NAME" tun.mode tap
+        # 关键修复：先以 autoconnect no 新建连接，避免 NetworkManager 在配置改完前
+        # 抢先自动激活，导致随后显式 connection up 报
+        # "Failed to find a compatible device for this connection"。
+        nmcli connection add type tun con-name "$NM_CON_NAME" ifname "$VPN_IF" \
+            connection.autoconnect no
         # 关键：只屏蔽 DHCP 下发的默认路由，SoftEther 下发的其他路由照常接受。
         # 不用 ipv4.ignore-auto-routes yes —— 那会把所有自动路由都丢掉。
         # never-default 已足以阻止 DHCP 续租（T1/T2）时把默认路由加回来。
         nmcli connection modify "$NM_CON_NAME" \
+            tun.mode tap \
             ipv4.method auto \
             ipv4.dhcp-timeout 120 \
             ipv4.never-default yes \
             ipv6.method disabled \
-            connection.autoconnect yes \
+            connection.autoconnect no \
             connection.autoconnect-retries 0
 
-        # 等待 DHCP 完成后再操作路由，避免 DHCP 晚于脚本完成而补写默认路由
-        if ! nmcli --wait 30 connection up "$NM_CON_NAME"; then
-            echo "错误：激活 NetworkManager 连接 $NM_CON_NAME 失败，请检查 vpncmd 是否已成功建立隧道。"
+        # 显式激活（配置已就绪），失败时短暂重试以兼容 NM 的瞬时状态
+        UP_OK=0
+        for attempt in 1 2 3; do
+            if nmcli --wait 30 connection up "$NM_CON_NAME"; then
+                UP_OK=1
+                break
+            fi
+            echo "    第 $attempt 次激活失败，2 秒后重试..."
+            sleep 2
+        done
+        if [ "$UP_OK" -ne 1 ]; then
+            echo "错误：激活 NetworkManager 连接 $NM_CON_NAME 失败。诊断信息："
+            nmcli device status | grep -E "DEVICE|$VPN_IF" || true
+            nmcli connection show "$NM_CON_NAME" | grep -E 'tun\.|ipv4.method|autoconnect' || true
             exit 1
         fi
 
+        # 激活成功后再恢复 autoconnect，保留“网卡重新出现时自动连接”的能力
+        nmcli connection modify "$NM_CON_NAME" connection.autoconnect yes
+
+        # 等待 DHCP 分配地址，替代固定 sleep，避免过早读取网关
         echo ">>> 等待 DHCP 完成..."
-        sleep 2
+        if ! wait_until "DHCP 地址分配" 30 ip_ready; then
+            echo "错误：等待 DHCP 地址超时。诊断信息："
+            nmcli device show "$VPN_IF" 2>/dev/null | grep -E 'IP4|DHCP4' || true
+            ip -4 addr show dev "$VPN_IF" || true
+            exit 1
+        fi
 
         echo ">>> 从 DHCP 信息中提取 VPN 网关..."
         # 注意：设置 never-default 后，部分 NetworkManager 版本不再把 DHCP 网关
@@ -265,7 +370,7 @@ case "$ACTION" in
             if ip route show "$net" 2>/dev/null | grep -q "$net"; then
                 echo "    [$net] 已存在，跳过"
             else
-                ip route add "$net" via "$VPN_DEFAULT_GW" dev "$VPN_IF"
+                ip route add "$net" via "$VPN_DEFAULT_GW" dev "$VPN_IF" onlink
                 echo "    [$net] 已添加"
             fi
         done
@@ -279,6 +384,15 @@ case "$ACTION" in
 
     disconnect|d)
         echo ">>> 断开账户: $ACCOUNT_NAME"
+
+        # 先关闭自动连接再 down，避免 NetworkManager 在设备仍存在时立刻回连
+        if nmcli -t -f NAME connection show | grep -qx "$NM_CON_NAME"; then
+            echo ">>> 停用 NetworkManager 连接..."
+            nmcli connection modify "$NM_CON_NAME" connection.autoconnect no &>/dev/null || true
+            nmcli connection down "$NM_CON_NAME" &>/dev/null || true
+            echo "    已停用: $NM_CON_NAME"
+        fi
+
         "$VPN_DIR/vpncmd" localhost /CLIENT /CMD AccountDisconnect "$ACCOUNT_NAME" || true
 
         echo ">>> 清理静态路由..."
@@ -286,12 +400,6 @@ case "$ACTION" in
             ip route del "$net" dev "$VPN_IF" 2>/dev/null && \
                 echo "    [$net] 已删除" || echo "    [$net] 未找到，跳过"
         done
-
-        echo ">>> 停用 NetworkManager 连接..."
-        if nmcli -t -f NAME connection show | grep -qx "$NM_CON_NAME"; then
-            nmcli connection down "$NM_CON_NAME" &>/dev/null || true
-            echo "    已停用: $NM_CON_NAME"
-        fi
 
         echo ">>> 停止 VPN Client 后台服务..."
         "$VPN_DIR/vpnclient" stop || true
